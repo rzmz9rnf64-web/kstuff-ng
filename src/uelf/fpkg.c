@@ -49,6 +49,7 @@ enum {
     FPKG_CONTROL_PATCH_READY = KSTUFF_FPKG_CONTROL_PATCH_READY,
     FPKG_CONTROL_QUERY_ACTIVE = KSTUFF_FPKG_CONTROL_QUERY_ACTIVE,
     FPKG_SCOPE_KIND_MASK = 0xff,
+    FPKG_SCOPE_TEMP_FLAG = 0x100,
     FPKG_SCOPE_DEPTH_SHIFT = 32,
 };
 
@@ -337,6 +338,7 @@ static int enter_fpkg_scope(uint64_t td, uint64_t kind)
 
 #if KSTUFF_FPKG_P2
 static void fpkg_p2_release_scope(struct kstuff_fpkg_scope* scope);
+static struct kstuff_fpkg_scope* fpkg_p2_scope_slot(uint64_t td);
 #endif
 
 static int leave_fpkg_scope(uint64_t td, uint64_t kind)
@@ -388,7 +390,39 @@ int current_fpkg_syscall_scope(int is_nmount, int* is_fpkg)
                 : (kind == KSTUFF_FPKG_SCOPE_GAME_UNMOUNT
                 || kind == KSTUFF_FPKG_SCOPE_FPKG_UNMOUNT);
     if(!allowed)
+    {
+#if KSTUFF_FPKG_P2
+        if(!is_nmount
+        && __atomic_load_n(&shared_area.fpkg_plaintext_key_pairs_outstanding,
+                           __ATOMIC_ACQUIRE))
+        {
+            // A failed PPR mount can roll back through an unmount syscall while
+            // its FPKG_MOUNT wrapper scope is still active on this thread.
+            if(kind == KSTUFF_FPKG_SCOPE_FPKG_MOUNT)
+            {
+                if(is_fpkg)
+                    *is_fpkg = 1;
+                return 1;
+            }
+            // ShellCore's launch-failure path can call unmount outside any
+            // wrapper scope.  Give that syscall a temporary unmount scope so
+            // the ClearKey lock hijack/emulation can run and be torn down at
+            // syscall exit.
+            if(kind == 0
+            && enter_fpkg_scope(td, KSTUFF_FPKG_SCOPE_GAME_UNMOUNT) == 0)
+            {
+                struct kstuff_fpkg_scope* scope = fpkg_p2_scope_slot(td);
+                if(scope)
+                    __atomic_fetch_or(&scope->state, FPKG_SCOPE_TEMP_FLAG,
+                                      __ATOMIC_ACQ_REL);
+                if(is_fpkg)
+                    *is_fpkg = 0;
+                return 1;
+            }
+        }
+#endif
         return 0;
+    }
     if(is_fpkg)
         *is_fpkg = kind == KSTUFF_FPKG_SCOPE_FPKG_MOUNT
                || kind == KSTUFF_FPKG_SCOPE_FPKG_UNMOUNT;
@@ -2489,7 +2523,13 @@ void fpkg_p2_syscall_exit(uint64_t flags)
     {
         struct kstuff_fpkg_scope* scope = fpkg_p2_current_scope();
         if(scope)
+        {
+            uint64_t td = __atomic_load_n(&scope->td, __ATOMIC_ACQUIRE);
+            uint64_t state = __atomic_load_n(&scope->state, __ATOMIC_ACQUIRE);
             fpkg_p2_release_scope(scope);
+            if(state & FPKG_SCOPE_TEMP_FLAG)
+                leave_fpkg_scope(td, state & FPKG_SCOPE_KIND_MASK);
+        }
     }
     if(flags & SYSCALL_EXIT_FPKG_P2_RESERVE)
         fpkg_p2_reserve_indices();
@@ -3124,6 +3164,9 @@ void handle_fpkg_syscall(uint64_t* regs, int is_nmount, int is_fpkg)
     {
         struct kstuff_fpkg_scope* scope = fpkg_p2_current_scope();
         uint64_t exit_flags = 0;
+        uint64_t state = scope
+            ? __atomic_load_n(&scope->state, __ATOMIC_ACQUIRE) : 0;
+        int temp = (state & FPKG_SCOPE_TEMP_FLAG) != 0;
         // Every FPKG/GAME unmount is armed, so ClearKey's error on FD/FC or legacy fake keys cannot fail the unmount; unmount never needs "kms".
         if(fpkg_p2_arm(scope, FPKG_P2_LOCK_SBL))
             exit_flags |= SYSCALL_EXIT_FPKG_P2_DISARM;
@@ -3132,8 +3175,19 @@ void handle_fpkg_syscall(uint64_t* regs, int is_nmount, int is_fpkg)
         && __atomic_load_n(&shared_area.gp_probe.idx_reserved,
                            __ATOMIC_ACQUIRE))
             exit_flags |= SYSCALL_EXIT_FPKG_P2_RESERVE;
-        if(exit_flags && start_syscall_with_exit_hook(regs, exit_flags)
-        && (exit_flags & SYSCALL_EXIT_FPKG_P2_DISARM))
+        int hook_failed = exit_flags
+            ? start_syscall_with_exit_hook(regs, exit_flags) : 1;
+        // A temporary scope created for an out-of-scope launch-failure unmount must not leak
+        // when the exit hook could not be installed or did not arm the disarm.
+        if(temp && (hook_failed
+                 || !(exit_flags & SYSCALL_EXIT_FPKG_P2_DISARM)))
+        {
+            uint64_t td = __atomic_load_n(&scope->td, __ATOMIC_ACQUIRE);
+            uint64_t kind = state & FPKG_SCOPE_KIND_MASK;
+            fpkg_p2_release_scope(scope);
+            leave_fpkg_scope(td, kind);
+        }
+        else if(hook_failed && (exit_flags & SYSCALL_EXIT_FPKG_P2_DISARM))
             fpkg_p2_release_scope(scope);
     }
 #else
